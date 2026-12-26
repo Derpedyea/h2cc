@@ -1,0 +1,82 @@
+name: h2cc
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 */6 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    outputs:
+      upstream: ${{ steps.merge.outputs.upstream }}
+      tree: ${{ steps.merge.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge FTLC locally
+        id: merge
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          git fetch --no-tags https://github.com/rysana-os/ftlc.git master
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo 'Already up to date'
+            exit 0
+          fi
+          git -c user.name=h2cc -c user.email=ci@localhost merge --no-ff --no-commit FETCH_HEAD
+          echo "upstream=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+      - name: Build and test
+        if: github.event_name != 'schedule' || steps.merge.outputs.upstream != ''
+        env:
+          FTLC_NOCACHE: '1'
+          SDL_VIDEO_DRIVER: x11
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libsdl3-dev libvulkan-dev glslc mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/rysana-os/ftlc/releases/download/0.4.24/ftlc-x64-linux -o ftlc
+          echo '7244508f1d3121e284c6c90a952976ba20c1e3168bf7337dc977af154bb9aa7c  ftlc' | sha256sum -c -
+          chmod +x ftlc
+          export PATH="$RUNNER_TEMP:$PATH"
+          cd "$GITHUB_WORKSPACE"
+          ./build.sh
+          xvfb-run -a ./tests/check.sh
+
+  publish:
+    needs: test
+    if: >-
+      github.repository == 'Derpedyea/h2cc' && github.ref == 'refs/heads/master' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      needs.test.outputs.upstream != ''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Push the tested merge
+        env:
+          UPSTREAM: ${{ needs.test.outputs.upstream }}
+          TREE: ${{ needs.test.outputs.tree }}
+        run: |
+          git fetch --no-tags https://github.com/rysana-os/ftlc.git master
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM"
+          merged=$(git merge-tree --write-tree HEAD FETCH_HEAD)
+          test "$merged" = "$TREE"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          commit=$(git commit-tree "$TREE" -p HEAD -p FETCH_HEAD -m "Merge FTLC ${UPSTREAM:0:12}")
+          git push origin "$commit:refs/heads/master"
