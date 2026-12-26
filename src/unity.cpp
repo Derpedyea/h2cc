@@ -50,9 +50,7 @@
 #include "front/lifetime.cpp"
 #include "ir/print.cpp"
 #include "ir/cfg.cpp"
-#if !defined(FTL_OS_LINUX)
 #include "ir/host_names.cpp"
-#endif
 #include "ir/lower.cpp"
 #include "ir/alias.cpp"
 #include "ir/mem2reg.cpp"
@@ -126,7 +124,6 @@
 #include "driver/asm_listing.cpp"
 #include "front/preprocessed_text.cpp"
 #include "driver/vscode.cpp"
-#include "driver/upgrade.cpp"
 #include "driver/main.cpp"
 #include "runtime_embed.cpp"
 #include "libimage_embed.cpp"

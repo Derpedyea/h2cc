@@ -26,6 +26,11 @@
 extern char** environ;
 
 namespace Ftl {
+inline String experimental_host(bool color) {
+    return String(color ? "\x1b[1;33m" : "") + "experimental:" + (color ? "\x1b[0m" : "") + " FTLC on "
+           + experimental_host_name + " is not yet tested like x86-64 Linux; see https://rysana.com/ftlc\n";
+}
+
 extern const char* const runtime_source;
 extern const char* const prelude_source;
 extern const char lib_image[];
@@ -250,6 +255,7 @@ struct Options {
     bool reactor = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
+    bool native_object = false;
     bool compile_only = false;
     bool syntax_only = false;
     u8 test_crash = 0;
@@ -344,7 +350,7 @@ String target_triple() {
 
 void print_version(FILE* to) {
     const char* stamp = std::getenv("FTLC_BUILD_STAMP") && *FTLC_VERSION_FULL ? FTLC_VERSION_FULL : nullptr;
-    std::fprintf(to, "ftlc %s (%s%s)%s%s\n", ftlc_public_version, Ftl::target_name().c_str(),
+    std::fprintf(to, "h2cc, experimental FTLC %s (%s%s)%s%s\n", ftlc_public_version, Ftl::target_name().c_str(),
                  !(Ftl::target_is_x64 && Ftl::target_os_linux) ? ", experimental" : "", stamp ? ", build " : "",
                  stamp ? stamp : "");
 }
@@ -381,11 +387,14 @@ constexpr bool cross_compiler = !(Ftl::arch_info.arch == Ftl::Arch::A64 && Ftl::
 #else
 constexpr bool cross_compiler = true;
 #endif
-String program_name() { return cross_compiler ? "ftlc-" + Ftl::target_name() : String("ftlc"); }
+String program_name() { return cross_compiler ? "h2cc-" + Ftl::target_name() : String("h2cc"); }
 
 constexpr Pair<const char*, const char*> help_topics[] = {
     {"output",
      "-o <file>\twrite the program to <file> (default: a.out)\n"
+#if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
+     "--native-object\twrite one ELF object for cc -no-pie (requires -o)\n"
+#endif
      "-c\tcompile only: one .o file per source file\n"
      "-S\twrite an assembly listing (.s)\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
@@ -643,7 +652,6 @@ String help_lines(StringView text, bool c) {
                                                                      : "compile and link a program (a.out)");
     use("        ", "run <file> [args]...", "compile and run it (also a #! script)");
     use("        ", "help [<topic>]", "more options and details");
-    use("        ", "upgrade [<version>]", "get the newest version, or <version>");
     String run_it = Ftl::target_os_windows ? " && a.exe"
                     : Ftl::target_os_macos ? ""
                     : !Ftl::target_os_unix ? ""
@@ -903,6 +911,7 @@ Options parse_args(int argc, char** argv) {
             o.opt_level = a.find_first_not_of('0', 2) == String::npos ? 0 : 3, level_given = true;
         else if (a == "-o" && i + 1 < argc) o.output = argv[++i], o.output_set = true;
         else if (a.starts_with("-o") && a.size() > 2) o.output = a.substr(2), o.output_set = true;
+        else if (a == "--native-object" && Ftl::target_is_x64 && Ftl::target_os_linux) o.native_object = true;
         else if (a == "-c") o.compile_only = true;
         else if (a == "-E") o.preprocess = true;
         else if (a == "-P") o.linemarkers = false;
@@ -1238,6 +1247,8 @@ Options parse_args(int argc, char** argv) {
         if (o.inputs.empty()) std::exit(0);
     }
     if (o.inputs.empty()) usage("no input files", nullptr, true);
+    if (o.native_object && (o.compile_only || o.assembly || o.preprocess || !o.output_set))
+        option_error("--native-object requires -o app.o and a whole program");
     for (usize k = 0; k < o.inputs.size(); ++k) {
         StringView in = o.inputs[k];
         usize slash = in.rfind('/');
@@ -1837,6 +1848,7 @@ void code_flags(const Options& opt) {
     const LinkFlags& l = opt.link;
     Ftl::lex_options.optimize = opt.opt_level > 0, Ftl::lex_options.optimize_size = opt.opt_level == 2, Ftl::lex_options.hardened = l.hardened;
     Ftl::stack_protector = Ftl::target_has_stack_protector ? (l.ssp_all ? 3 : l.ssp_strong ? 2 : l.ssp ? 1 : 0) : 0;
+    Ftl::native_object = opt.native_object;
     Ftl::plain_char_signed = !l.unsigned_char, Ftl::signed_wrap = l.wrapv;
     Ftl::rounding_math = l.rounding_math;
 }
@@ -3279,7 +3291,19 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (diag_errors()) diag_finish();
     if (!undefined_uses.empty()) {
         erase_if(undefined_uses, [](const IR::UndefinedUse& u) { return !u.irf->undefined_called; });
-        if (!undefined_uses.empty() && !opt.assembly) {
+        if (opt.native_object) {
+            for (auto u : undefined_uses) {
+                Func* f = u.fn;
+                auto scalar = [](const Type* t) {
+                    return t->is_scalar() && t->size <= 8 && !(t->is_ptr() && t->base->kind == TypeKind::Func);
+                };
+                if ((cxx && !f->extern_c && f->c_linkage != 1) || f->ty->variadic ||
+                    (f->ty->base->kind != TypeKind::Void && !scalar(f->ty->base)) ||
+                    !std::ranges::all_of(f->ty->params, scalar))
+                    fatal(f->loc, "native import '{}' needs a fixed C signature using scalars or data pointers", u.irf->name);
+                mod.host_imports[u.irf].second = interner().name(f->name);
+            }
+        } else if (!undefined_uses.empty() && !opt.assembly) {
             link_again(prog, undefined_uses);
             IR::report_undefined(prog, undefined_uses, lo.units);
         }
@@ -3470,7 +3494,7 @@ StringView uncached_variable() {
 
 bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache::Config& cfg, Ftl::Hash128& key,
                Ftl::Hash128& pack) {
-    if (opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
+    if (opt.native_object || opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
         || opt.time_json || opt.plugin_trace || !opt.facts.empty()
         || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty()
         || opt.fix != Ftl::FixMode::Off)
@@ -3556,8 +3580,7 @@ int main_on_large_stack(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "help") == 0) help(argc > 2 ? argv[2] : nullptr);
     if (argc >= 2 && std::strcmp(argv[1], "run") == 0) return Run::main(argc, argv, 2, false);
     if (argc >= 2 && std::strcmp(argv[1], "upgrade") == 0)
-        return argc > 2 && (!std::strcmp(argv[2], "--help") || !std::strcmp(argv[2], "-h")) ? Upgrade::help()
-                                                                                         : Upgrade::main(argc, argv);
+        option_error("update h2cc from the fork and rebuild with ./build.sh");
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--diff-opt") == 0) return Run::main(argc, argv, 1, true);
         if (argv[i][0] != '-') break;

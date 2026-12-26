@@ -17,15 +17,6 @@
 #include "support/sha256.h"
 #include "version.h"
 
-namespace Ftl {
-
-inline String experimental_host(bool color) {
-    return String(color ? "\x1b[1;33m" : "") + "experimental:" + (color ? "\x1b[0m" : "") + " FTLC on "
-           + experimental_host_name + " is not yet tested like x86-64 Linux; see https://rysana.com/ftlc\n";
-}
-
-}
-
 namespace Ftl::Upgrade {
 
 inline constexpr const char* site = "https://rysana.com/ftlc/";

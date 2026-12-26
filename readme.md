@@ -1,28 +1,23 @@
-# FTLC
+# h2cc
 
-FTLC is a fast C23 and C++23 compiler with its own runtime and library.
+An experimental [FTLC](https://github.com/rysana-os/ftlc) fork for Hydrogen. On Linux x86-64, `--native-object` compiles a whole C or C++ program into one ELF object that the system linker can link with SDL3, Vulkan and other C libraries. The default build stays static.
 
-- Tested against GCC and Clang on tens of millions of programs and real-world projects.
-- Zero dependencies; static executables for x86-64 Linux (best support), arm64 Linux, macOS,
-  Windows and WebAssembly (WASI).
-- Optimizes by default and compiles on all cores, direct to machine code.
-- Clear diagnostics with auto-fixes, built-in lints, and JSON form for tools.
-- Make it your own: [plugins](docs/plugins.md) fuse into the compiler and run at native speed.
-  They can read files, check types, generate code, and add syntax and errors of their own.
+## Build
 
-## Install
+Install [FTLC 0.4.24](https://github.com/rysana-os/ftlc/releases/tag/0.4.24) on PATH, then run `./build.sh`. The compiler is `build/h2cc`.
 
 ```sh
-curl -fsSL https://ftlc.sh | bash
+build/h2cc --native-object -O3 main.cpp -o main.o
+cc -no-pie -pthread main.o -lSDL3 -lvulkan -o app
 ```
 
-This release has binaries for x86-64 (2013+) Linux and, experimental, arm64 Linux and macOS on Apple silicon. On other machines, [build from source](docs/build.md).
+After running the tests, add `-isystem build/include` for SDL3 and Vulkan headers. Pass all source files together. Use fixed C signatures with scalars up to 64 bits and data pointers. Pass structs by pointer. Regular FTLC function pointers are IDs. See [callback.cpp](tests/callback.cpp) for a named export and a synchronous Vulkan callback.
 
-## More
+## Tests and updates
 
-- Docs: [start here](docs/start-here.md)
-- News: [rysana.com/ftlc/news](https://rysana.com/ftlc/news)
-- Issues: [rysana.com/ftlc/issues](https://rysana.com/ftlc/issues)
+Run `./tests/check.sh` with a C compiler, SDL3 and Vulkan development headers, glslc, a Vulkan 1.3 driver and a display. CI uses Mesa and Xvfb.
+
+[GitHub Actions](https://github.com/Derpedyea/h2cc/actions/workflows/h2cc.yml) checks upstream master every six hours and on manual dispatch. It tests the merged tree before pushing. Conflicts and failed checks leave master unchanged. Run `git pull --ff-only` and `./build.sh` to update a local build.
 
 ## License
 
