@@ -313,7 +313,9 @@ struct __locale_struct __ftl_c_locale;
 locale_t __ftl_cur_locale = (locale_t)-1L;
 locale_t newlocale(int mask, const char* loc, locale_t base) {
   (void)mask, (void)base;
-  return !*loc || !strcmp(loc, "C") || !strcmp(loc, "POSIX") ? &__ftl_c_locale : 0;
+  if (!*loc || (loc[0] == 'C' && (!loc[1] || loc[1] == '.')) || !strcmp(loc, "POSIX")) return &__ftl_c_locale;
+  errno = 2;
+  return 0;
 }
 locale_t duplocale(locale_t l) { return l == (locale_t)-1L ? &__ftl_c_locale : l; }
 void freelocale(locale_t l) { (void)l; }

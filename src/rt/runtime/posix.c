@@ -1397,3 +1397,43 @@ void rewinddir(DIR* d) {
   __builtin_syscall(__FTL_NR_lseek, d->fd, 0, 0);
   d->pos = d->len = 0;
 }
+DIR* opendir(const char* path);
+struct dirent* readdir(DIR* d);
+int __ftl_scandir_cmp(const void* a, const void* b, void* f) {
+  return (*(int (**)(const struct dirent**, const struct dirent**))f)(a, b);
+}
+int scandir(const char* path, struct dirent*** list, int (*filter)(const struct dirent*),
+            int (*compar)(const struct dirent**, const struct dirent**)) {
+  DIR* d = opendir(path);
+  if (!d) return -1;
+  struct dirent **v = 0, *e;
+  unsigned long n = 0, cap = 0;
+  int saved = errno;
+  errno = 0;
+  while ((e = readdir(d))) {
+    if (filter && !filter(e)) { errno = 0; continue; }
+    unsigned long len = ((unsigned long)(e->d_name - (char*)e) + strlen(e->d_name) + 8) & ~7UL;
+    struct dirent** nv = n < cap ? v : (struct dirent**)realloc(v, (cap = cap ? cap * 2 : 16) * sizeof *v);
+    struct dirent* c = nv ? (struct dirent*)malloc(len) : 0;
+    if (nv) v = nv;
+    if (!c) { errno = 12; break; }
+    memcpy(c, e, len);
+    v[n++] = c;
+    errno = 0;
+  }
+  if (errno) {
+    int err = errno;
+    while (n) free(v[--n]);
+    free(v);
+    closedir(d);
+    errno = err;
+    return -1;
+  }
+  closedir(d);
+  if (compar && n > 1) qsort_r(v, n, sizeof *v, __ftl_scandir_cmp, &compar);
+  errno = saved;
+  *list = v;
+  return (int)n;
+}
+int alphasort(const struct dirent** a, const struct dirent** b) { return strcoll((*a)->d_name, (*b)->d_name); }
+int versionsort(const struct dirent** a, const struct dirent** b) { return strverscmp((*a)->d_name, (*b)->d_name); }

@@ -480,6 +480,7 @@ Expr* Parser::member_pointer_at(SrcLoc loc) {
             if (TemplateDef* lt = gl->second->tmpl ? gl->second->tmpl : lambda_sig_of(gl->second)) {
                 pos_ = targs_at;
                 Vec<TArg> given = parse_template_arg_list(lt);
+                if (is(Tok::LParen)) return rewound(start);
                 Vec<Expr*> none;
                 Func* f = instantiate_generic_lambda(cls, none, loc, &given);
                 if (auto st = lambda_self_tys_.find(f); st != lambda_self_tys_.end() && is_captureless(cls)) {
@@ -498,6 +499,7 @@ Expr* Parser::member_pointer_at(SrcLoc loc) {
         if (tds.empty()) return rewound(start);
         pos_ = targs_at;
         Vec<TArg> bound = parse_template_arg_list(tds[0], &tds);
+        if (is(Tok::LParen)) return rewound(start);
         Vec<Func*> insts;
         for (TemplateDef* td : tds) {
             bool pack = !td->params.empty() && td->params.back().is_pack;
@@ -1597,9 +1599,27 @@ bool Parser::fp_served(Type* from, Type* to) {
 
 void Parser::warn_fp_casts() {
     for (FpCastSite& s : fp_cast_sites_) {
-        if (!s.fn) s.fn = func_of_id(s.id);
         String tk = sig_key(s.to);
         auto d = fp_dispatchers_.find("P:" + tk);
+        if (s.from) {
+            String fk = sig_key(s.from);
+            auto at = addr_taken_.find(fk);
+            if (d == fp_dispatchers_.end() || !d->second.user_call || at == addr_taken_.end()) continue;
+            if (any_of(fp_cast_fns_, [&](const auto& c) { return c.second.contains(fk); })) continue;
+            auto g = find_if(at->second, [&](Func* f) {
+                Type* vt = visible_func_type(f);
+                return func_ids_.contains(f) && (!f->cls || f->is_static) && sig_key(vt) != tk && !fp_served(vt, s.to);
+            });
+            if (g == at->second.end()) continue;
+            diag_note("FTLC calls through a pointer of another function type only when both signatures are scalar: "
+                      "at most six integer and eight floating-point arguments, not variadic");
+            warning(Warn::FunctionPointerCast, s.loc,
+                    "a call through this pointer does not reach '{}' (or another function of type '{}') in FTLC and "
+                    "returns 0",
+                    String(interner().name((*g)->name)), Types::display(s.from));
+            continue;
+        }
+        if (!s.fn) s.fn = func_of_id(s.id);
         if (d == fp_dispatchers_.end() || !d->second.user_call || !s.fn || !func_ids_.contains(s.fn)
             || any_of(func_ids_, [&](const auto& g) {
                    return g.first->name == s.fn->name && sig_key(visible_func_type(g.first)) == tk;
@@ -1666,13 +1686,16 @@ bool Parser::build_fn_dispatchers() {
                 Type* vt = fp_cands_[info.open_scanned].vt;
                 if (vt->variadic || (f->cls && !f->is_static)) continue;
                 usize n = vt->params.size(), m = info.fty->params.size();
-                bool ok = !f->cls && (info.noproto ? f->ty->params.size() == n : n == m)
+                bool ok = (info.noproto ? f->ty->params.size() == n : n == m)
                     && abi_kind(vt->base) == abi_kind(info.fty->base);
                 for (usize i = 0; ok && i < n; ++i)
                     ok = abi_kind(vt->params[i]) != 3 && (i >= m || abi_kind(vt->params[i]) == abi_kind(info.fty->params[i]));
                 if (!ok && !info.noproto) ok = vt_key(vt) == sk;
                 if (ok) info.open_fns.push_back(f);
             }
+            if (auto at = addr_taken_.find(sk); at != addr_taken_.end())
+                for (Func* f : at->second)
+                    if (f->cls && !f->is_static && !contains(info.open_fns, f)) info.open_fns.push_back(f);
         }
         Vec<Func*> with_bases;
         UnorderedMap<Func*, Vec<Type*>> via_base;
@@ -1834,6 +1857,9 @@ bool Parser::build_fn_dispatchers() {
         }
         d->fp_table.clear();
         auto unknown = [](const Func* f) { return !f->body && f->ty->noproto; };
+        auto other_type = [&](Func* f) {
+            return (open || data_arms) && !(f->cls && !f->is_static) && (info.noproto || vt_key(visible_func_type(f)) != sk);
+        };
         auto fitted = [&](Func* f, Vec<Expr*> a) {
             return abi_result(call_func(f, unknown(f) ? std::move(a) : abi_args(f->ty->params, f->hidden, a, loc), loc),
                               info.fty->base, loc);
@@ -1906,7 +1932,7 @@ bool Parser::build_fn_dispatchers() {
             u8 mode = u8(1 + wide + 2 * (raw_fn != nullptr));
             if (t && (f || info.null_arm_mode == mode)) return t;
             if (!f) info.null_arm_mode = mode;
-            bool convert = f && (unknown(f) || ((open || data_arms) && (info.noproto || vt_key(visible_func_type(f)) != sk)));
+            bool convert = f && (unknown(f) || other_type(f));
             t = arena().make<Func>();
             t->name = interner().intern(String(interner().name(f ? f->name : d->name)) + ".fnptr."
                                         + std::to_string(info.thunks.size()));
@@ -1938,7 +1964,7 @@ bool Parser::build_fn_dispatchers() {
                 d->fp_table.push_back({func_ids_[f], t});
                 continue;
             }
-            if (unknown(f) || ((open || data_arms) && (info.noproto || vt_key(visible_func_type(f)) != sk))) {
+            if (unknown(f) || other_type(f)) {
                 finish(fitted(f, make_args()), func_ids_[f]);
                 continue;
             }

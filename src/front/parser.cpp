@@ -39,8 +39,10 @@ Program Parser::run() {
         collect_inits();
     }
     finish_noproto_calls(true);
-    auto link_to = [&](Func* af, Func* tf) {
-        if (af != tf && !af->body && !af->link && tf->body && !af->runtime && !alias_thunk(af, tf)) af->link = tf;
+    auto link_to = [&](Func* af, Func* tf, bool symbol = false) {
+        if (af != tf && !af->body && !af->link && tf->body && !af->runtime
+            && ((symbol && unit_langs_ && (af->c_linkage == 1) != (tf->c_linkage == 1)) || !alias_thunk(af, tf)))
+            af->link = tf;
     };
     unit_weak_end();
     for (auto [af, tf] : alias_to_) link_to(af, tf);
@@ -59,10 +61,10 @@ Program Parser::run() {
                 && none_of(prog_.funcs,
                                         [&](const Func* d) { return d->name == f->name && d->body && !d->runtime; }))
                 alias_thunk(f, r);
-    for (auto [f, first] : asm_same_func_) link_to(first, f);
+    for (auto [f, first] : asm_same_func_) link_to(first, f, true);
     for (auto [f, first] : asm_same_func_) {
         while (first->link) first = first->link;
-        link_to(f, first);
+        link_to(f, first, true);
     }
     if (unit_langs_) set_lang(lib_cxx_);
     if (unit_langs_ || !c_view_first_.empty())

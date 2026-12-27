@@ -386,6 +386,7 @@ struct DeclSpec {
     u32 spec_align = ~0u;
     bool is_static = false, is_typedef = false, is_extern = false, is_const = false, is_auto = false;
     bool decltype_auto = false;
+    bool atomic_auto = false;
     bool memptr_cleared = false, memptr_const = false, memptr_const_kw = false;
     bool is_tls = false;
     bool static_kw = false;
@@ -721,7 +722,7 @@ class Parser {
     };
     int better_candidate(const IcsCand& x, const IcsCand& y);
     bool unordered_templates(const IcsCand& x, const IcsCand& y);
-    int tie_break(Func* f, usize fskip, Func* g, usize gskip);
+    int tie_break(Func* f, usize fskip, Func* g, usize gskip, usize fargs = SIZE_MAX, usize gargs = SIZE_MAX);
     Func* pick_overload(const Vec<Func*>& cands, Vec<Expr*>& args, SrcLoc loc, const char* what, u32 name,
                         bool obj_first = false, bool copy_init = false);
     [[noreturn, gnu::noinline, gnu::cold]] void no_match_error(const Vec<Func*>& cands, Vec<Expr*>& args, SrcLoc loc,
@@ -1314,7 +1315,7 @@ class Parser {
     bool trait_value(StringView base, const Vec<Type*>& ts);
     Expr* gnu_type_trait(StringView name, SrcLoc loc);
     Expr* member_pointer_trait(StringView name, SrcLoc loc);
-    bool expand_pattern_arg(Vec<TArg>& v, bool value = false, const TParamDef* tp = nullptr);
+    bool expand_pattern_arg(Vec<TArg>& v, bool value = false, const TParamDef* tp = nullptr, bool in_parens = false);
     struct PatternPacks {
         Vec<Pair<u32, Type*>> packs;
         Vec<Pair<usize, u32>> fpacks;
@@ -1680,7 +1681,8 @@ class Parser {
     void relayout_users(StructDef* done);
     bool laid_out_early(const StructDef* sd, Type* t);
     u32 cand_mark_ = 0;
-    int more_specialized(const Func* a, const Func* b, usize drop_a = 0, usize drop_b = 0);
+    int more_specialized(const Func* a, const Func* b, usize drop_a = 0, usize drop_b = 0, usize args_a = SIZE_MAX,
+                         usize args_b = SIZE_MAX);
     int more_specialized(TemplateDef* ta, TemplateDef* tb, usize na, usize nb, usize drop_a = 0, usize drop_b = 0);
     int conversion_more_specialized(TemplateDef* ta, TemplateDef* tb);
     friend struct PartialOrder;
@@ -1750,6 +1752,7 @@ class Parser {
         Func* fn;
         Type* to;
         i64 id;
+        Type* from = nullptr;
     };
     Vec<FpCastSite> fp_cast_sites_;
     bool fp_served(Type* from, Type* to);
@@ -3410,6 +3413,9 @@ class Parser {
     Vec<u32> body_labels_;
     Vec<Pair<u32, SrcLoc>> body_label_uses_;
     UnorderedMap<Func*, UnorderedMap<u32, Vec<Var*>>> label_vars_;
+    void forget_labels(Func* f) {
+        pending_gotos_.erase(f), label_live_.erase(f), label_vars_.erase(f);
+    }
     UnorderedMap<Var*, bool> bypass_scan_;
     void goto_destroys(GotoSite& g, const Vec<LiveObj>& at_label, const Vec<Var*>& label_vars);
     Vec<Var*> scope_vars(usize from = 0);
@@ -4358,6 +4364,9 @@ class Parser {
     Type* const_ptr(Type* base) { return const_ptr_of(base, false); }
     UnorderedMap<Type*, Type*> atomic_types_, volatile_types_;
     Type* qualified_type(Type* base, bool atomic);
+    Type* c_atomic_type(Type* base);
+    Expr* atomic_struct_copy(Expr* l, Expr* r);
+    bool atomic_copy_off_ = false;
     Type* unqualified_type(Type* t, bool atomic);
     Expr* asm_expr(AsmOp o, i64 width, const Vec<Expr*>& args, SrcLoc loc);
     Expr* atomic_rmw(ExprKind op, Expr* l, Expr* r, bool old, SrcLoc loc);
@@ -5788,6 +5797,7 @@ class Parser {
     bool starts_decl();
     Stmt* statement();
     Stmt* statement_scoped();
+    [[gnu::noinline]] void c_block_edge(bool enter);
     Stmt* statement_inner();
     void discarded_volatile_call(Stmt* s, usize e_from);
     Stmt* cond_decl_loop(Stmt* s, Stmt* init, Expr* c, u32 d0, SrcLoc loc);

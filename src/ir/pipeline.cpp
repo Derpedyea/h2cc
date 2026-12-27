@@ -335,7 +335,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (GATED(loops, retire_narrow_counters(f))) eliminate_dead_code(f);
         if (renumber) local_value_numbering(m, f);
         GATED(loops, promote_loop_loads(f));
-        if (phi_join_reloads(f)) local_value_numbering(m, f);
+        if (phi_join_reloads(f, loops)) local_value_numbering(m, f);
         if (forward_stores_through_joins(f) && widen_sign_extensions(f)) eliminate_dead_code(f);
         simplify_rounds(f, 4, false);
         if (GATED(loops, unswitch_loops(f))) {
@@ -448,6 +448,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             if (full && simplify_cfg(f) && combine_byte_loads(f)) simplify(f);
             if (full && combine_byte_stores(f)) simplify(f);
             if (full && lower_builtin_calls(m, f)) simplify(f);
+            if (full && target_has_x86_vector_ops) vector_shift_immediates(m, f);
             eliminate_dead_code(f);
             if (full && GATED(has_equality_chain(f), merge_equality_chains(f)))
                 simplify_cfg(f), eliminate_dead_code(f);

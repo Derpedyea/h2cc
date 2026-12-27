@@ -298,7 +298,7 @@ struct Fold {
         MaskTest = 12,    LeaAdd = 13,      FmaNeg = 14,      AndnNot = 15,     BlsOperand = 16,
         SplitCond = 17,   BtTest = 18,      ShiftCount = 19,  LowBits = 20,     ByteSplat = 21,
         Rol16Ext = 22,    TestCond = 23,    LeaScaled = 24,   ByteSwap16 = 25,  BzhiMask = 26,
-        BsrXor = 27,      TestReg = 28,
+        BsrXor = 27,      TestReg = 28,     PTestFlags = 29,
     };
     static bool reads_operands(Kind k) { return k >= Address; }
 };
@@ -582,7 +582,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             f_.blocks = std::move(layout);
             f_.cfg_changed();
             bool g_rebase = false, g_count = false, g_or = false, g_xor = false, g_widen = false, g_fabs = false;
-            bool g_cold_call = false;
+            bool g_cold_call = false, g_mulh = false;
             unsigned g_div = 0;
             for (Block* b : f_.blocks)
                 for (const Inst* i : b->insts) switch (i->op) {
@@ -598,6 +598,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         loop_mul_const_ |= i->op == Op::Mul && b->loop_depth > 0 && i->ops[1]->op == Op::Const;
                         break;
                     case Op::FAbs: g_fabs |= b->loop_depth > 0; break;
+                    case Op::MulHU: case Op::MulHS: g_mulh |= i->ty == Ty::I64; break;
                     case Op::Call:
                         g_cold_call |= (b->hint_cold && b->loop_depth > 0) || (i->callee && (i->callee->attrs & FnAttr::Cold));
                         break;
@@ -628,6 +629,21 @@ class FuncGen : public FuncAlloc<FuncGen> {
                             }
             }
             if ((g_div & 3) == 3 || (g_div & 12) == 12) pair_divisions(f_);
+            if (g_mulh)
+                for (Block* b : f_.blocks)
+                    for (usize k = 0; k < b->insts.size(); ++k) {
+                        Inst* h = b->insts[k];
+                        if ((h->op != Op::MulHU && h->op != Op::MulHS) || h->ty != Ty::I64) continue;
+                        for (usize j = k + 1; j < b->insts.size() && j <= k + 12; ++j) {
+                            Inst* m = b->insts[j];
+                            if (m->op != Op::Mul || m->ty != Ty::I64 || m->ops.size() != 2
+                                || !((m->ops[0] == h->ops[0] && m->ops[1] == h->ops[1])
+                                     || (m->ops[0] == h->ops[1] && m->ops[1] == h->ops[0])))
+                                continue;
+                            if (j > k + 1) b->erase_at(j), b->insert_at(k + 1, m);
+                            break;
+                        }
+                    }
             for (Block* b : f_.blocks)
                 if (b->loop_depth > 0 && !b->cold && extreme_update(b) && !(measured_share(f_, b->preds[0], b) > 0.1f))
                     b->cold = true;
@@ -915,17 +931,27 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (uses_[z->id].size() == 1 && !skip_[z->id]) skip_[z->id] = Fold::ByteSplat;
             }
         for (Block* b : f_.blocks) {
-            if (!seen(Op::VOp)) break;
+            if (!seen(Op::VOp) && !seen(Op::VToInt)) break;
             for (usize k = 0; k + 2 < b->insts.size(); ++k) {
                 Inst* v = b->insts[k];
                 Inst* c = b->insts[k + 1];
                 Inst* br = b->insts[k + 2];
-                if (v->op == Op::VOp && (v->imm & vop_kdst) && !skip_[v->id] && uses_[v->id].size() == 1
-                    && (c->op == Op::Eq || c->op == Op::Ne) && skip_[c->id] == Fold::Fused && !carry_fused_[c->id]
-                    && c->ops[0] == v && is_zero_const(c->ops[1]) && br->op == Op::CondBr && br->ops[0] == c)
-                    skip_[v->id] = Fold::MaskTest;
+                if (!skip_[v->id] && uses_[v->id].size() == 1 && (c->op == Op::Eq || c->op == Op::Ne)
+                    && skip_[c->id] == Fold::Fused && !carry_fused_[c->id] && c->ops[0] == v
+                    && is_zero_const(c->ops[1]) && br->op == Op::CondBr && br->ops[0] == c) {
+                    if (v->op == Op::VOp && (v->imm & vop_kdst)) skip_[v->id] = Fold::MaskTest;
+                    else if (is_ptest(v)) skip_[v->id] = Fold::PTestFlags;
+                }
             }
         }
+        if (seen(Op::VOp))
+            for (Inst* v : insts_of(f_))
+                if (v->op == Op::VOp && v->imm == x86_vop_low128 && !skip_[v->id] && !skip_[v->ops[0]->id]
+                    && !uses_[v->id].empty() && std::all_of(uses_[v->id].begin(), uses_[v->id].end(), [&](const Inst* u) {
+                           return u->op == Op::Store && u->mem == Ty::V128 && u->ops[1] == v && u->ops[0] != v
+                               && !skip_[u->id];
+                       }))
+                    skip_[v->id] = Fold::LowBits;
         if (seen(Op::Ovf)) {
             ovf_src_.assign(n, 0);
             for (Block* b : f_.blocks)
@@ -1638,6 +1664,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 case Op::Syscall:
                 case Op::MemCopy: m |= rcx | rdx | (owns_r11(i) ? r11 : 0); break;
                 case Op::Switch: m |= r11; break;
+                case Op::VOp:
+                    if (i->imm & vop_strcmp) {
+                        u32 r = i->ty == Ty::V128 ? 1u << XMM0 : rcx;
+                        m |= r | (i->ops.size() == 4 ? rax | rdx : 0);
+                        if (!uses_[i->id].empty() && !(i->imm >> vop_str_cc_shift & 31)) exempt = {i->id, r};
+                    }
+                    break;
                 default: break;
             }
             if (owns_rax(i)) m |= rax;
@@ -1662,7 +1695,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
 #define FTL_FIXED_OPS(b)                                                                                          \
     (b(Op::Arg) | b(Op::Shl) | b(Op::Shr) | b(Op::Sar) | b(Op::Rotl) | b(Op::SDiv) | b(Op::UDiv) | b(Op::SRem)     \
      | b(Op::URem) | b(Op::MulHS) | b(Op::MulHU) | b(Op::Select) | b(Op::Call) | b(Op::Syscall) | b(Op::MemCopy) \
-     | b(Op::Switch))
+     | b(Op::Switch) | b(Op::VOp))
         return op_in(op, FTL_FIXED_OPS(op_bit_lo), FTL_FIXED_OPS(op_bit_hi));
 #undef FTL_FIXED_OPS
     }
@@ -1714,9 +1747,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         iv.avoid_soft = true;
     }
     static bool cheap_remat(const Inst* o) {
-        return (o->op == Op::Const && fits_i32(o->imm)) || o->op == Op::FConst;
+        return o->op == Op::Const || o->op == Op::FConst;
     }
     static bool takes_imm(const Inst* u, const Inst* c) {
+        if (c->op == Op::Const && !fits_i32(c->imm)) return u->block && u->block->loop_depth == 0;
         if (u->op == Op::Select) return u->ops[1] != c && u->ops[2] != c;
         if (u->op == Op::Shl || u->op == Op::Shr || u->op == Op::Sar) return u->ops[0] != c;
         return true;
@@ -2998,6 +3032,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (in_reg(v) && !is_xmm(reg_of(v))) fatal("internal: %s %%%d: an xmm operand in a general register", f_.name.c_str(), v->id);
 #endif
         if (in_reg(v)) return reg_of(v);
+        if (skip_[v->id] == Fold::LowBits) return get_xmm(v->ops[0], scratch);
         if (scratch == XTmp) scratch = xmm_tmp();
         else if (scratch == XS) scratch = xs();
         move_to(scratch, v);
@@ -3770,9 +3805,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case AsmOp::Barrier: fence_bytes(k); break;
             case AsmOp::Trap: a_.ud2(); return;
             case AsmOp::FrameAddr: a_.mov_rr(RAX, RBP, true); return;
-            case AsmOp::Blob:
-                for (char c : mod_.strings[size]) a_.byte(u8(c));
+            case AsmOp::Blob: {
+                const String& s = mod_.strings[size & ~asm_blob_dual];
+                usize from = 0, to = s.size();
+                if (size & asm_blob_dual) {
+                    usize n = u8(s[0]) | usize(u8(s[1])) << 8 | usize(u8(s[2])) << 16 | usize(u8(s[3])) << 24;
+                    from = vex() ? 4 + n : 4, to = vex() ? s.size() : 4 + n;
+                }
+                for (usize k = from; k < to; ++k) a_.byte(u8(s[k]));
                 return;
+            }
             case AsmOp::NakedBlob: return;
             case AsmOp::AtomicLoad:
             case AsmOp::AtomicAnd:
@@ -4477,6 +4519,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static bool is_carry_compare(const Inst* c) {
         if (is_bit_test(c)) return true;
         if (c->op == Op::Ult || c->op == Op::Ugt) return true;
+        if (c->op == Op::Uge || c->op == Op::Ule) return true;
         if ((c->op == Op::FGe || c->op == Op::FLe) && c->ops[0] != c->ops[1]) return true;
         return zero_test(c);
     }
@@ -4499,6 +4542,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             emit_compare(c);
             return true;
         }
+        if (Cond cf = add_carry(c); cf != CO) return cf == CAE;
         Inst* a = c->ops[0];
         Inst* b = c->ops[1];
         bool w = a->ty == Ty::I64;
@@ -4514,13 +4558,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
             }
             return c->op == Op::Ne || c->op == Op::Ugt || c->op == Op::Sgt;
         }
-        if (c->op == Op::Ugt) swap(a, b);
+        bool inverted = c->op == Op::Uge || c->op == Op::Ule;
+        if (c->op == Op::Ugt || c->op == Op::Ule) swap(a, b);
         if (a->op == Op::Const && a->imm == 0) {
             a_.alu_ri(Alu::Cmp, get_gpr(b, STmp), 1, w);
-            return true;
+            return !inverted;
         }
         alu_operand(Alu::Cmp, get_gpr(a, STmp), b, w);
-        return false;
+        return inverted;
     }
 
     struct JumpTable {
@@ -4661,6 +4706,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
             mask_into_k1(c->ops[0]);
             a_.kortestq(1, 1);
             branch(c->op == Op::Eq ? CE : CNE, t, f, next);
+            return;
+        }
+        if (skip_[c->id] == Fold::Fused && skip_[c->ops[0]->id] == Fold::PTestFlags) {
+            u32 held = tmps_taken();
+            Cond cc = emit_ptest(c->ops[0]);
+            if (tmps_taken() & ~held) release_tmps_taken(held);
+            branch(c->op == Op::Ne ? cc : invert(cc), t, f, next);
             return;
         }
         if (skip_[c->id] == Fold::Fused && flags_reusable(c, br->block)) {
@@ -5757,12 +5809,36 @@ class FuncGen : public FuncAlloc<FuncGen> {
         for (Inst* o : u->ops) n += o == l ? 1 : skip_[o->id] == Fold::LoadOperand ? 2 : 0;
         return n == 1;
     }
+    void str_compare(Inst* i) {
+        i64 enc = i->imm & ~(vop_strcmp | i64{31} << vop_str_cc_shift);
+        int cc = int(i->imm >> vop_str_cc_shift & 31);
+        Inst* y = i->ops[1];
+        if (i->ops.size() == 4) {
+            move_to(RAX, i->ops[2]);
+            move_to(RDX, i->ops[3]);
+        }
+        Reg rx = get_xmm(i->ops[0], XTmp);
+        if (vex() && spilled(y)) {
+            vex_encoded_mem(enc, rx, 0, spill_mem(loc_[y->id]));
+        } else {
+            Reg ry = get_xmm(y, XS);
+            if (vex()) vex_encoded(enc, rx, 0, ry);
+            else sse_encoded(enc, rx, ry);
+        }
+        if (i->ty == Ty::V128) return finish(i, XMM0);
+        if (!cc) return finish(i, RCX);
+        Reg d = dest(i, STmp);
+        a_.setcc(static_cast<Cond>(cc - 1), d);
+        a_.movzx8(d, d);
+        finish(i, d);
+    }
     void vec_op(Inst* i) {
         i64 enc = i->imm;
         if (enc & vop_evex) {
             vec_op_evex(i);
             return;
         }
+        if (enc & vop_strcmp) return str_compare(i);
         Reg d = dest(i, XS);
         Inst* x = i->ops[0];
         if (skip_[x->id] == Fold::LoadOperand && broadcast128(i, x)) {
@@ -5832,8 +5908,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     at_addr(x->ops[0]->ops[0], STmp, [&](const Mem& m) { vex_encoded_mem(enc, d, 0, m); });
                 } else if (x->op == Op::Load && skip_[x->id] == Fold::LoadOperand) {
                     at_addr(x->ops[0], STmp, [&](const Mem& m) { vex_encoded_mem(enc, d, 0, m); });
-                } else {
-                    vex_encoded(enc, d, 0, get_xmm(x, XTmp));
+                } else if (Reg rx = get_xmm(x, XTmp); enc != x86_vop_low128 || rx != d) {
+                    vex_encoded(enc, d, 0, rx);
                 }
             } else if (enc & vop_is4) {
                 Inst* y = i->ops[1];
@@ -5892,6 +5968,17 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         finish(i, d);
     }
+    static bool is_ptest(const Inst* v) {
+        return v->op == Op::VToInt && v->imm >= i64(VToIntKind::PTestZ) && v->imm <= i64(VToIntKind::PTestNzc);
+    }
+    Cond emit_ptest(Inst* i) {
+        Reg x = get_xmm(i->ops[0], XS), y = get_xmm(i->ops[1], XTmp);
+        bool l = i->ops[0]->ty == Ty::V256;
+        if (l || vex()) a_.vex_rr(2, 1, 0x17, x, 0, y, l);
+        else a_.rr({0x0F, 0x38, 0x17}, x, y, false, false, 0x66);
+        auto k = static_cast<VToIntKind>(i->imm);
+        return k == VToIntKind::PTestZ ? CE : k == VToIntKind::PTestC ? CB : CA;
+    }
     void vec_to_int(Inst* i) {
         if (is_fp(i->ty)) {
             Reg fd = dest(i, XS);
@@ -5899,6 +5986,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
             return finish(i, fd);
         }
         Reg d = dest(i, STmp);
+        if (is_ptest(i)) {
+            a_.setcc(emit_ptest(i), d);
+            a_.movzx8(d, d);
+            return finish(i, d);
+        }
         Reg x = get_xmm(i->ops[0], XS);
         bool l = i->ops[0]->ty == Ty::V256;
         if (static_cast<VToIntKind>(i->imm & 255) == VToIntKind::Extract) {
@@ -8321,7 +8413,7 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
                 key_u64(h, u64(refs.strings.ordinal(i32(i->imm))));
                 if (refs.strings.size() > n) key_string(h, m, i->imm);
             } else if (is_asm(i, AsmOp::Blob) || is_asm(i, AsmOp::NakedBlob)) {
-                key_string(h, m, asm_arg(i));
+                key_string(h, m, asm_arg(i) & ~asm_blob_dual);
             }
             auto op_id = [](const Inst* x) { return x ? u64(u32(x->id)) : u64{0xffffffff}; };
             usize n = i->ops.size(), k = 0;

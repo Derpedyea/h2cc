@@ -559,6 +559,7 @@ struct Expr {
     }
     u8 vph() const { return kind == ExprKind::Int && (bit_offset & 0xF0) == 0xF0 ? bit_offset & 0xF : 0; }
     bool is_vph() const { return vph() == 1; }
+    bool direct_list() const { return kind == ExprKind::InitList && bit_offset == 1; }
 
   private:
     static Vec<Expr*>* copy_list(const Vec<Expr*>& v);

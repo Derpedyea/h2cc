@@ -11,7 +11,7 @@ curl -fsSL https://ftlc.sh | bash   # install the newest release in ~/.ftlc/bin
 ```
 
 ```sh
-ftlc upgrade   # the newest release (ftlc upgrade 0.4.25: that version)
+ftlc upgrade   # the newest release (ftlc upgrade 0.4.26: that version)
 ```
 
 ```sh

@@ -78,8 +78,10 @@ does not support gives one error (the few noted below throw at run time instead)
 - Locales: only `"C"`, `"POSIX"`, `"C.UTF-8"` and `""`. `std::locale` with another name throws `std::runtime_error`
   at run time; `setlocale` returns null.
 - Wide-character functions (`iswalpha`, `towupper` ...) know only ASCII.
+- `scanf` follows the C standard where glibc does not: a field that only begins a number (`"12e+3"` read with `%4lf`, `"0xZ"` with `%x`, `"0b2"` with `%b`) is a matching failure, not 12 or 0.
 - No `iconv`: UTF-8 only.
 - Time zones: `std::chrono` knows only UTC; on Linux `localtime` and `TZ` use the system's zone files.
-- No DNS: `getaddrinfo` takes numeric addresses, `localhost` and `/etc/hosts` names.
+- No DNS on Linux: `getaddrinfo` takes numeric addresses, `localhost` and `/etc/hosts` names.
+  On macOS and Windows it uses the system's resolver.
 - Threads cannot be cancelled (`pthread_cancel` returns `ENOSYS`); robust mutexes behave as normal ones; no
   `mq_notify` with `SIGEV_THREAD`.

@@ -1510,7 +1510,7 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
             if (is_i128(l->ty)) l = cast(l, long_type);
             if (is_i128(r->ty)) r = cast(r, long_type);
         } else {
-            if (Type* o = (is_i128(l->ty) ? r : l)->ty; cxx() && o->is_class() && !is_i128(o))
+            if (Type* o = (is_i128(l->ty) ? r : l)->ty; cxx() && (o->is_class() || o->is_enum) && !is_i128(o))
                 if (Expr* u = user_operator(op_name(op), {l, r}, loc)) return u;
             return i128_binary(op, l, r, loc);
         }
@@ -1982,6 +1982,62 @@ Type* Parser::qualified_type(Type* base, bool atomic) {
     return t;
 }
 
+Type* Parser::c_atomic_type(Type* base) {
+    bool atomic_struct = base->is_struct() && base->size <= 16 && std::has_single_bit(base->size);
+    if (!base->is_scalar() && !base->is_struct()) return base;
+    base = qualified_type(base, true);
+    if (atomic_struct) base->align = max(base->align, base->size);
+    return base;
+}
+
+Expr* Parser::atomic_struct_copy(Expr* l, Expr* r) {
+    auto locked = [&](const Type* t) {
+        return t->atomic && t->is_struct() && !(t->size <= 8 && std::has_single_bit(t->size)) && t->size;
+    };
+    bool from = locked(r->ty) && lvalue_operand(r), to = locked(l->ty) && l->is_lvalue();
+    if ((!from && !to) || !fn_ || in_runtime() || atomic_copy_off_) return nullptr;
+    SrcLoc loc = r->loc;
+    Type* vp = ptr(void_type);
+    Expr* seq = nullptr;
+    auto at = [&](Expr* e, Var*& pv) {
+        Type* plain = unqualified_type(e->ty, true);
+        pv = new_temp(ptr(plain), loc);
+        seq = comma(seq, assign(var_ref(pv, loc), cast(addr_of(e), ptr(plain))));
+        return plain;
+    };
+    auto addr = [&](Var* v) { return cast(var_ref(v, loc), vp); };
+    auto lock = [&](Var* pv, Expr* body) {
+        Expr* e = comma(rt_call(HookId::rt_atomic_lock, {addr(pv)}, loc), cast(body, void_type));
+        return comma(e, rt_call(HookId::rt_atomic_unlock, {addr(pv)}, loc));
+    };
+    Var* src = nullptr;
+    if (from) {
+        Var* pv = nullptr;
+        Type* plain = at(r, pv);
+        Var* v = new_temp(plain, loc);
+        Expr* ld = plain->size == 16
+            ? rt_call(HookId::rt_atomic_load16, {addr(pv), cast(addr_of(var_ref(v, loc)), vp)}, loc)
+            : lock(pv, assign(var_ref(v, loc), deref(var_ref(pv, loc), loc)));
+        seq = comma(seq, cast(ld, void_type));
+        r = var_ref(v, loc);
+        src = v;
+    }
+    if (!to) return comma(seq, assign(l, r));
+    Var* pv = nullptr;
+    Type* plain = at(l, pv);
+    if (!src) {
+        src = new_temp(plain, loc);
+        seq = comma(seq, assign(var_ref(src, loc), r));
+    }
+    Expr* st = plain->size == 16
+        ? rt_call(HookId::rt_atomic_rmw16,
+                  {addr(pv), cast(addr_of(var_ref(src, loc)), vp), cast(int_lit(0, long_type, loc), vp),
+                   int_lit(6, int_type, loc)},
+                  loc)
+        : lock(pv, assign(deref(var_ref(pv, loc), loc), var_ref(src, loc)));
+    return comma(comma(seq, cast(st, void_type)), var_ref(src, loc));
+}
+
 Type* Parser::unqualified_type(Type* t, bool atomic) {
     if (!(atomic ? t->atomic : t->vol)) return t;
     for (const auto& kv : atomic ? atomic_types_ : volatile_types_)
@@ -2209,6 +2265,8 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
     if (cxx() && l->kind != ExprKind::Var)
         if (Expr* x = assign_value_first(l, r)) return x;
     if (l->kind == ExprKind::Comma) return comma(l->a, assign(l->b, r, user));
+    if ((l->ty->atomic || r->ty->atomic) && l->ty->is_struct() && !cxx()) [[unlikely]]
+        if (Expr* x = atomic_struct_copy(l, r)) return x;
     if (cxx() && l->kind == ExprKind::Assign && (l->ty->is_scalar() || l->ty->is_class()) && is_simple_lvalue(l->a)) {
         bool scalar = l->ty->is_scalar() || is_i128(l->ty) || is_sf(l->ty) || is_cplx(l->ty);
         if (!scalar || r->kind == ExprKind::Int || r->kind == ExprKind::Float || r->kind == ExprKind::InitList)
@@ -2436,8 +2494,9 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
                 && any_of(cands, [&](const Func* f) {
                        if (!f->tmpl_inst || f->ty->params.size() != f->hidden + 1u) return false;
                        Type* p = f->ty->params[f->hidden];
+                       bool c = ((p->pcv | unref(p)->cv) & Type::cv_const) != 0;
                        return p->kind == TypeKind::Ref && !p->copy_in && unref(p)->is_struct() && unref(p)->sd == l->ty->sd
-                           && (((p->pcv | unref(p)->cv) & Type::cv_const) != 0) == p->rref;
+                           && (c == p->rref || (p->rref && !has_implicit_move_ctor(l->ty->sd)));
                    });
             if (!cands.empty() && (!(same_class && !own_copy) || closer || obj_const(l) || vol || tmpl)) {
                 Vec<Expr*> args{l, r};

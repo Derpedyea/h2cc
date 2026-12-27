@@ -2146,7 +2146,9 @@ class Lowerer {
         if constexpr (!target_has_x86_vector_ops) {
             if (n == "__builtin_ftl_vop" || n == "__builtin_ftl_vop3" || n == "__builtin_ftl_vopk"
                 || n == "__builtin_ftl_vmload" || n == "__builtin_ftl_vmstore" || n == "__builtin_ftl_vmaskload"
-                || n == "__builtin_ftl_vmaskstore" || n == "__builtin_ftl_vtoint" || n == "__builtin_ftl_vgop")
+                || n == "__builtin_ftl_vmaskstore" || n == "__builtin_ftl_vtoint" || n == "__builtin_ftl_vgop"
+                || n == "__builtin_ftl_vtest"
+                || n == "__builtin_ftl_vstr")
                 fatal(e->loc, "'{}': x86 vector intrinsics are not available on {}", n,
                       target_name());
         }
@@ -2175,6 +2177,21 @@ class Lowerer {
             Ty rt = enc & vop_kdst ? Ty::I64 : enc & vop_d512 ? Ty::V512 : enc & vop_d256 ? Ty::V256 : Ty::V128;
             Inst* r = one ? emit(Op::VOp, rt, {x}) : z ? emit(Op::VOp, rt, {x, y, z}) : emit(Op::VOp, rt, {x, y});
             r->imm = enc;
+            vstore(d, r);
+            return d;
+        }
+        if (n == "__builtin_ftl_vstr" && e->cargs().size() == 6) {
+            i64 enc = constant(e->cargs()[0]);
+            Inst* d = value(e->cargs()[1]);
+            Inst* x = vload(value(e->cargs()[2]));
+            Inst* y = vload(value(e->cargs()[3]));
+            Inst* la = value(e->cargs()[4]);
+            Inst* lb = value(e->cargs()[5]);
+            bool mask = !(u8(enc) & 1) && !(enc >> vop_str_cc_shift & 31), lengths = u8(enc) < 0x62;
+            Ty rt = mask ? Ty::V128 : Ty::I64;
+            Inst* r = lengths ? emit(Op::VOp, rt, {x, y, la, lb}) : emit(Op::VOp, rt, {x, y});
+            r->imm = enc | vop_strcmp;
+            if (!mask) return r;
             vstore(d, r);
             return d;
         }
@@ -2293,6 +2310,15 @@ class Lowerer {
             r->imm = lanes >> 9 & 3;
             vstore(d, r);
             return d;
+        }
+        if (n == "__builtin_ftl_vtest" && e->cargs().size() == 3) {
+            i64 kind = constant(e->cargs()[0]);
+            if ((kind & 15) < i64(VToIntKind::PTestZ) || (kind & 15) > i64(VToIntKind::PTestNzc))
+                fatal(e->loc, "internal: '{}': bad kind", n);
+            Inst* a = vload(value(e->cargs()[1]), kind & 16);
+            Inst* r = emit(Op::VToInt, Ty::I32, {a, vload(value(e->cargs()[2]), kind & 16)});
+            r->imm = kind & 15;
+            return emit(Op::ZExt, Ty::I64, {r});
         }
         if (n == "__builtin_ftl_vgop" && e->cargs().size() == 3) {
             i64 enc = constant(e->cargs()[0]);
