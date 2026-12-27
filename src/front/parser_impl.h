@@ -442,11 +442,13 @@ class Parser {
         if (lx.lib_load) {
             Vec<u32> keys;
             library_demand_keys(lx.lib_load, keys);
-            for (u32 k : keys) {
-                if (k >= decl_pending_.size()) decl_pending_.resize(max<usize>(k + 1, interner().size() + 64));
-                decl_open_ += !decl_pending_[k];
-                decl_pending_[k] |= 2;
-            }
+            usize top = 0;
+            for (u32 k : keys) top = max<usize>(top, k + 1);
+            if (top > decl_pending_.size()) decl_pending_.resize(max<usize>(top, interner().size() + 64));
+            u8* pend = decl_pending_.data();
+            usize open = 0;
+            for (u32 k : keys) open += !pend[k], pend[k] |= 2;
+            decl_open_ += open;
             for (auto [h, sym] : lx.lib_hooks)
                 if (sym < decl_pending_.size() && (decl_pending_[sym] & 2)
                     && (usize(h) < hook_names_begin || usize(h) >= hook_entry_begin))
@@ -828,9 +830,11 @@ class Parser {
     Expr* upcast(Expr* p, Type* to_base, bool glvalue = false);
     usize base_subobjects(Type* base, Type* d);
     Type* lib_base_type(Type* t);
-    bool lib_base_of(Type* base, Type* cls) {
+    bool lib_base_of(Type* base, Type* cls, u32* off = nullptr) {
         Type* lb = base->is_owning() && cls->is_class() ? lib_base_type(cls) : nullptr;
-        return lb && same_type(lb, Types::unqual(base));
+        if (!lb || !same_type(lb, Types::unqual(base))) return false;
+        const VBase* via = nullptr;
+        return !off || (find_field(cls, S___base, off, &via) && !via);
     }
     Expr* lib_subobject(Expr* e);
     bool class_declares(Type* cls, u32 name);
@@ -1732,7 +1736,8 @@ class Parser {
     Type* closure_base_to(Type* t, Type* fty);
     Expr* closure_as_fn_ptr(Expr* e, SrcLoc loc);
     bool alias_retyped(Type* a, Type* t);
-    bool alias_thunk(Func* af, Func* tf);
+    bool scalar_signature(const Type* f);
+    bool alias_thunk(Func* af, Func* tf, bool any_type = false);
     Expr* abi_value(Expr* e, Type* to);
     Vec<Expr*> abi_args(const Vec<Type*>& ps, usize from, const Vec<Expr*>& args, SrcLoc loc);
     Expr* abi_result(Expr* c, Type* want, SrcLoc loc);
@@ -2851,6 +2856,11 @@ class Parser {
     bool extern_c_ = false;
     bool c_linkage() const { return !cxx() || extern_c_; }
     bool user_extern_c_ = false;
+    bool user_malloc_ = false;
+    void note_volatile() {
+        if (!in_runtime()) prog_.volatile_seen = true;
+        else if (fn_) fn_->rt_vol = true;
+    }
     bool lang_at(usize pos) const;
     u32 hook_sym_[hook_count] = {};
     i32 hook_off_[hook_count];
@@ -2952,6 +2962,15 @@ class Parser {
         bool weak = false;
     };
     UnorderedMap<void*, TuDef> tu_defs_;
+    struct TuFacts {
+        static constexpr u16 mask = FnAttr::Pure | FnAttr::Const | FnAttr::NoReturn;
+        Func* f;
+        usize unit;
+        u32 read;
+        u16 fn;
+        u64 nonnull;
+    };
+    Vec<TuFacts> tu_facts_;
     struct GlobalDecl {
         usize unit;
         Type* ty;
@@ -2992,6 +3011,7 @@ class Parser {
     void made_weak(const void* e);
     struct WeakLater { const void* e; SrcLoc loc; String name; };
     Vec<WeakLater> tu_weak_later_;
+    void facts_of_defining_unit();
     void unit_weak_end();
     const LexResult::AttrRec* var_attrs_ = nullptr;
     void note_section(Var* g, usize from, usize to) {
